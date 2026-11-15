@@ -73,6 +73,7 @@ export const PUBLIC_ROUTES = [
   '/knowledge',
   '/login',
   '/register',
+  '/forgot-password',
   '/reset-password',
 ];
 
@@ -88,6 +89,7 @@ export function isPublicPath(path: string): boolean {
 export const AUTH_PATHS = {
   login: '/login',
   register: '/register',
+  forgotPassword: '/forgot-password',
   resetPassword: '/reset-password',
 } as const;
 

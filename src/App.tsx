@@ -38,9 +38,14 @@ import sasyashieldLogo from './assets/sasyashield-logo.png';
 
 import { ArrowLeft, Leaf } from 'lucide-react';
 import { Button } from './components/common/Button';
+import { RouterProvider, useRouter } from './lib/router';
+import { AUTH_PATHS } from './lib/routes';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
+import { ResetPasswordPage } from './pages/ResetPasswordPage';
 
 const MainAppContent: React.FC = () => {
   const { user, loading, connection } = useAuth();
+  const { path, navigate } = useRouter();
   const [currentTab, setCurrentTab] = useState<NavigationTab>('dashboard');
   const [authView, setAuthView] = useState<'none' | 'login' | 'register' | 'farm-work'>('none');
 
@@ -50,6 +55,29 @@ const MainAppContent: React.FC = () => {
   const [isAddActivityOpen, setIsAddActivityOpen] = useState(false);
   const [isAddInputOpen, setIsAddInputOpen] = useState(false);
   const [isPestObsModalOpen, setIsPestObsModalOpen] = useState(false);
+
+  if (path === AUTH_PATHS.forgotPassword) {
+    return (
+      <ForgotPasswordPage
+        onBackToLogin={() => {
+          setAuthView('login');
+          navigate(AUTH_PATHS.login);
+        }}
+      />
+    );
+  }
+
+  if (path === AUTH_PATHS.resetPassword) {
+    return (
+      <ResetPasswordPage
+        onBackToLogin={() => {
+          setAuthView('login');
+          navigate(AUTH_PATHS.login);
+        }}
+        onRequestNewLink={() => navigate(AUTH_PATHS.forgotPassword)}
+      />
+    );
+  }
 
   if (loading || connection.status === 'checking') {
     return (
@@ -91,9 +119,25 @@ const MainAppContent: React.FC = () => {
 
   // Not logged in → landing page, auth, or public farm work board
   if (!user && authView === 'none') {
+    if (path === AUTH_PATHS.login || path === AUTH_PATHS.register) {
+      return (
+        <AuthPage
+          initialMode={path === AUTH_PATHS.register ? 'register' : 'login'}
+          onBackToLanding={() => {
+            setAuthView('none');
+            navigate('/');
+          }}
+          onForgotPassword={() => navigate(AUTH_PATHS.forgotPassword)}
+        />
+      );
+    }
+
     return (
       <LandingPage
-        onGoToAuth={(mode) => setAuthView(mode)}
+        onGoToAuth={(mode) => {
+          setAuthView(mode);
+          navigate(mode === 'register' ? AUTH_PATHS.register : AUTH_PATHS.login);
+        }}
         onBrowseJobs={() => setAuthView('farm-work')}
       />
     );
@@ -165,7 +209,11 @@ const MainAppContent: React.FC = () => {
     return (
       <AuthPage
         initialMode={authView}
-        onBackToLanding={() => setAuthView('none')}
+        onBackToLanding={() => {
+          setAuthView('none');
+          navigate('/');
+        }}
+        onForgotPassword={() => navigate(AUTH_PATHS.forgotPassword)}
       />
     );
   }
@@ -236,7 +284,9 @@ const MainAppContent: React.FC = () => {
 export function App() {
   return (
     <AuthProvider>
-      <MainAppContent />
+      <RouterProvider>
+        <MainAppContent />
+      </RouterProvider>
     </AuthProvider>
   );
 }

@@ -10,11 +10,13 @@ import { FarmingType } from '../types';
 interface AuthPageProps {
   initialMode?: 'login' | 'register';
   onBackToLanding: () => void;
+  onForgotPassword: () => void;
 }
 
 export const AuthPage: React.FC<AuthPageProps> = ({
   initialMode = 'login',
   onBackToLanding,
+  onForgotPassword,
 }) => {
   const { signIn, signUp } = useAuth();
   const [isRegister, setIsRegister] = useState(initialMode === 'register');
@@ -282,21 +284,20 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           </form>
 
           {/* Password reset hint */}
+          {!isRegister && (
           <div className="mt-6 pt-5 border-t border-slate-100 text-center">
             <p className="text-xs text-slate-400">
               Forgot your password?{' '}
               <button
                 type="button"
-                onClick={() => {
-                  // handled by the AuthPage reset flow below if email is entered
-                  setError('Enter your email above and use "Forgot Password" — this feature coming soon.');
-                }}
+                onClick={onForgotPassword}
                 className="text-emerald-700 font-semibold hover:underline cursor-pointer"
               >
-                Reset Password
+                Reset password
               </button>
             </p>
           </div>
+          )}
         </div>
       </div>
     </div>

@@ -8,6 +8,7 @@ import {
   type SupabaseHealthResult,
 } from '../lib/supabaseHealth';
 import { UserProfile, FarmingType } from '../types';
+import { AUTH_PATHS } from '../lib/routes';
 
 interface SignUpData {
   email: string;
@@ -31,6 +32,7 @@ interface AuthContextType {
   user: User | null;
   profile: UserProfile | null;
   session: Session | null;
+  isPasswordRecovery: boolean;
   loading: boolean;
   isConfigured: boolean;
   connection: ConnectionState;
@@ -38,6 +40,7 @@ interface AuthContextType {
   signUp: (data: SignUpData) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
   resetPassword: (email: string) => Promise<{ error: string | null }>;
+  updatePassword: (password: string) => Promise<{ error: string | null }>;
   updateProfile: (updates: Partial<UserProfile>) => Promise<{ error: string | null }>;
 }
 
@@ -49,6 +52,12 @@ const checkingConnection: ConnectionState = {
   detail: 'Checking connection...',
   code: 'checking',
 };
+
+function hasRecoveryCallback(): boolean {
+  const search = new URLSearchParams(window.location.search);
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  return search.get('type') === 'recovery' || hash.get('type') === 'recovery';
+}
 
 function healthToConnection(result: SupabaseHealthResult): ConnectionState {
   return {
@@ -68,6 +77,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [session, setSession] = useState<Session | null>(null);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(hasRecoveryCallback);
   const [loading, setLoading] = useState(true);
   const [connection, setConnection] = useState<ConnectionState>(checkingConnection);
 
@@ -136,7 +146,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let cancelled = false;
-    let unsubscribe: (() => void) | undefined;
+    const subscription = supabase
+      ? supabase.auth.onAuthStateChange((event, nextSession) => {
+          setSession(nextSession);
+          setUser(nextSession?.user ?? null);
+
+          if (event === 'PASSWORD_RECOVERY' && nextSession) {
+            setIsPasswordRecovery(true);
+          } else if (event === 'SIGNED_OUT' || !nextSession) {
+            setIsPasswordRecovery(false);
+          }
+
+          if (nextSession?.user) {
+            void fetchProfile(nextSession.user.id, nextSession.user.email);
+          } else {
+            setProfile(null);
+          }
+        }).data.subscription
+      : null;
 
     const init = async () => {
       setConnection(checkingConnection);
@@ -169,21 +196,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(initialSession?.user ?? null);
       if (initialSession?.user) {
         await fetchProfile(initialSession.user.id, initialSession.user.email);
+      } else {
+        setIsPasswordRecovery(false);
       }
 
-      const { data: { subscription } } = supabase.auth.onAuthStateChange(
-        async (_event, nextSession) => {
-          setSession(nextSession);
-          setUser(nextSession?.user ?? null);
-          if (nextSession?.user) {
-            await fetchProfile(nextSession.user.id, nextSession.user.email);
-          } else {
-            setProfile(null);
-          }
-          setLoading(false);
-        }
-      );
-      unsubscribe = () => subscription.unsubscribe();
       setLoading(false);
     };
 
@@ -191,7 +207,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => {
       cancelled = true;
-      unsubscribe?.();
+      subscription?.unsubscribe();
     };
   }, []);
 
@@ -244,9 +260,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const resetPassword = async (email: string): Promise<{ error: string | null }> => {
     if (!supabase) return { error: notConfiguredAuthError(connection) };
     const { error } = await supabase.auth.resetPasswordForEmail(email, {
-      redirectTo: `${window.location.origin}/reset-password`,
+      redirectTo: `${window.location.origin}${AUTH_PATHS.resetPassword}`,
     });
     return { error: error ? error.message : null };
+  };
+
+  const updatePassword = async (password: string): Promise<{ error: string | null }> => {
+    if (!supabase || !isPasswordRecovery) {
+      return { error: 'A valid password recovery session is required.' };
+    }
+
+    const { data, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError) return { error: sessionError.message };
+    if (!data.session || data.session.user.id !== user?.id) {
+      return { error: 'Your password recovery session has expired. Request a new reset email.' };
+    }
+
+    const { error } = await supabase.auth.updateUser({ password });
+    return { error: error?.message ?? null };
   };
 
   const updateProfile = async (updates: Partial<UserProfile>): Promise<{ error: string | null }> => {
@@ -271,6 +302,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         profile,
         session,
+        isPasswordRecovery,
         loading,
         isConfigured: connection.status === 'connected',
         connection,
@@ -278,6 +310,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         signUp,
         signOut,
         resetPassword,
+        updatePassword,
         updateProfile,
       }}
     >
