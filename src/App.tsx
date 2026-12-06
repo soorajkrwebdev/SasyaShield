@@ -42,6 +42,7 @@ import { RouterProvider, useRouter } from './lib/router';
 import { AUTH_PATHS } from './lib/routes';
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
 import { ResetPasswordPage } from './pages/ResetPasswordPage';
+import { LanguageWelcomeProvider } from './components/common/LanguageWelcome';
 
 const MainAppContent: React.FC = () => {
   const { user, loading, connection } = useAuth();
@@ -285,7 +286,9 @@ export function App() {
   return (
     <AuthProvider>
       <RouterProvider>
-        <MainAppContent />
+        <LanguageWelcomeProvider>
+          <MainAppContent />
+        </LanguageWelcomeProvider>
       </RouterProvider>
     </AuthProvider>
   );

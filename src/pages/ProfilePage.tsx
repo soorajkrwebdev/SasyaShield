@@ -5,10 +5,12 @@ import { Select } from '../components/common/Select';
 import { Button } from '../components/common/Button';
 import { FarmingType } from '../types';
 import { getDistrictsForState, getStateNames, getTaluksForDistrict, isValidStateDistrict } from '../data/indianStates';
-import { Check } from 'lucide-react';
+import { Check, Languages } from 'lucide-react';
+import { useLanguageWelcome } from '../components/common/useLanguageWelcome';
 
 export const ProfilePage: React.FC = () => {
   const { profile, updateProfile } = useAuth();
+  const { openLanguageWelcome } = useLanguageWelcome();
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -74,6 +76,27 @@ export const ProfilePage: React.FC = () => {
         <p className="text-xs sm:text-sm text-slate-500 mt-1">
           Manage your agricultural background, regional agro-climatic zone, and preferences
         </p>
+      </div>
+
+      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200/80 bg-white p-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+        <div className="flex items-start gap-3">
+          <Languages className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700" aria-hidden="true" />
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">Language help</h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500">
+              Choose English or view instructions for translating this page into another language in your browser.
+            </p>
+          </div>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="shrink-0 self-start sm:self-auto"
+          onClick={openLanguageWelcome}
+        >
+          Language instructions
+        </Button>
       </div>
 
       {/* Main Profile Form */}
