@@ -28,18 +28,22 @@ jobs:
       - name: Run market-data sweep for Karnataka and Kerala
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          MARKET_DATA_INGEST_SECRET: ${{ secrets.MARKET_DATA_INGEST_SECRET }}
           INPUT_STATES: ${{ github.event.inputs.states || 'Karnataka,Keralam' }}
         run: |
           node --input-type=module <<'EOF'
           import fs from 'node:fs';
 
           const rawUrl = (process.env.SUPABASE_URL ?? '').trim().replace(/\/+$/, '');
-          const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim();
+          const publishableKey = (process.env.SUPABASE_PUBLISHABLE_KEY ?? '').trim();
+          const ingestSecret = (process.env.MARKET_DATA_INGEST_SECRET ?? '').trim();
           const summaryPath = process.env.GITHUB_STEP_SUMMARY;
 
-          if (!rawUrl || !serviceKey) {
-            console.error('Missing required GitHub secrets: SUPABASE_URL and/or SUPABASE_SERVICE_ROLE_KEY.');
+          if (!rawUrl || !publishableKey || !ingestSecret) {
+            console.error(
+              'Missing required GitHub secrets: SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, and/or MARKET_DATA_INGEST_SECRET.',
+            );
             process.exit(1);
           }
 
@@ -52,10 +56,22 @@ jobs:
           const maxAttempts = 3;
           const requestTimeoutMs = 90_000;
 
+          class NonRetryableHttpError extends Error {
+            constructor(message) {
+              super(message);
+              this.name = 'NonRetryableHttpError';
+            }
+          }
+
           function redact(text) {
-            return String(text ?? '')
-              .replaceAll(serviceKey, '[REDACTED]')
-              .replace(/(api[-_]?key=|Bearer\s+)[^\s"'&]+/gi, '$1[REDACTED]');
+            let output = String(text ?? '');
+            for (const secret of [ingestSecret, publishableKey]) {
+              if (secret) output = output.replaceAll(secret, '[REDACTED]');
+            }
+            return output.replace(
+              /(api[-_]?key=|apikey:\s*|x-ingest-secret:\s*|Bearer\s+)[^\s"'&]+/gi,
+              '$1[REDACTED]',
+            );
           }
 
           async function sleep(ms) {
@@ -69,8 +85,8 @@ jobs:
                 const res = await fetch(endpoint, {
                   method: 'POST',
                   headers: {
-                    Authorization: `Bearer ${serviceKey}`,
-                    apikey: serviceKey,
+                    apikey: publishableKey,
+                    'x-ingest-secret': ingestSecret,
                     'Content-Type': 'application/json',
                   },
                   body: JSON.stringify({ mode: 'sweep', state }),
@@ -98,7 +114,9 @@ jobs:
 
                 if (!res.ok || !body?.ok) {
                   lastError = `HTTP ${res.status}: ${redact(body?.error ?? JSON.stringify(body))}`;
-                  if (attempt < maxAttempts && retryable) continue;
+                  if (res.status === 401 || res.status === 403 || !retryable) {
+                    throw new NonRetryableHttpError(lastError);
+                  }
                   throw new Error(lastError);
                 }
 
@@ -114,6 +132,9 @@ jobs:
                   top_crops: Array.isArray(body.crops) ? body.crops.slice(0, 10) : [],
                 };
               } catch (err) {
+                if (err instanceof NonRetryableHttpError) {
+                  throw new Error(`[${state}] failed without retry: ${err.message}`);
+                }
                 lastError = redact(err instanceof Error ? err.message : String(err));
                 if (attempt < maxAttempts) {
                   const backoffMs = 5_000 * attempt;

@@ -21,6 +21,10 @@ import {
   resolveIngestionPlan,
   type CommodityPlan,
 } from '../_shared/marketDataModes.ts';
+import {
+  authorizeMarketDataRequest,
+  type AuthGetUserClient,
+} from '../_shared/marketDataAuth.ts';
 
 // ── Proven data.gov.in upstream (FarmLynq's working approach) ──────────────────
 // Official Government of India resource "Current Daily Price of Various
@@ -238,6 +242,7 @@ Deno.serve(async (request: Request) => {
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  const ingestSecret = Deno.env.get('MARKET_DATA_INGEST_SECRET');
   const apiKey = Deno.env.get('DATA_GOV_IN_API_KEY');
   if (!supabaseUrl || !serviceRoleKey) {
     return jsonResponse({ error: 'Required Edge Function secrets are not configured.' }, 500);
@@ -250,7 +255,7 @@ Deno.serve(async (request: Request) => {
   const serviceClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { autoRefreshToken: false, persistSession: false },
   });
-  if (!(await authorize(request, serviceClient.auth, serviceRoleKey))) {
+  if (!(await authorize(request, serviceClient.auth, serviceRoleKey, ingestSecret))) {
     return jsonResponse({ error: 'Ingestion is restricted to authorized operators.' }, 403);
   }
 
@@ -510,14 +515,12 @@ async function upsertRecords(serviceClient: ReturnType<typeof createClient>, rec
 
 async function authorize(
   request: Request,
-  authClient: Pick<ReturnType<typeof createClient>['auth'], 'getUser'>,
+  authClient: AuthGetUserClient,
   serviceRoleKey: string,
+  ingestSecret?: string,
 ): Promise<boolean> {
-  const authorization = request.headers.get('authorization') ?? '';
-  const token = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
-  if (!token) return false;
-  if (token === serviceRoleKey) return true;
-
-  const { data, error } = await authClient.getUser(token);
-  return !error && data.user?.app_metadata?.market_data_ingest === true;
+  return authorizeMarketDataRequest(request, authClient, {
+    serviceRoleKey,
+    ingestSecret,
+  });
 }
