@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { EmptyState } from '../../components/common/EmptyState';
 import { Badge } from '../../components/common/Badge';
 import {
@@ -18,9 +18,11 @@ import { useFarmData } from '../../contexts/FarmContext';
 import {
   fetchMarketPrices,
   fetchDistinctMarketCrops,
+  fetchDistinctMarketStates,
   COMMODITY_ALIASES,
   MarketAnalysisResult,
 } from '../../services/marketService';
+import { getCanonicalCommodityName } from '../../services/marketCommodityMapping';
 import {
   classifyMarketPriceFreshness,
   parseMarketPriceDate,
@@ -82,44 +84,61 @@ export const MarketPage: React.FC = () => {
   const [selectedCrop, setSelectedCrop] = useState<string>(
     matchedFarmerCrops[0] ?? SUPPORTED_CROPS[0] ?? 'Arecanut',
   );
+  const hasManualCropSelection = useRef(false);
   const [stateFilter, setStateFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [result, setResult] = useState<MarketAnalysisResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [showAllRecords, setShowAllRecords] = useState(false);
-  // Raw commodity labels actually present in market_prices (sweep stores new
-  // labels verbatim, so the dropdown grows without a code change per crop).
+  // Raw commodity labels and states actually present in market_prices.
   const [dbCrops, setDbCrops] = useState<string[]>([]);
-  const allCropOptions = Array.from(new Set([...SUPPORTED_CROPS, ...dbCrops])).sort();
+  const [dbStates, setDbStates] = useState<string[]>([]);
+  const allCropOptions = Array.from(
+    new Set([...SUPPORTED_CROPS, ...dbCrops.map((crop) => getCanonicalCommodityName(crop))]),
+  ).sort();
+
+  const handleSelectCrop = (crop: string) => {
+    hasManualCropSelection.current = true;
+    setSelectedCrop(crop);
+  };
+
+  const firstMatchedFarmerCrop = matchedFarmerCrops[0] ?? '';
+  useEffect(() => {
+    if (!hasManualCropSelection.current && firstMatchedFarmerCrop) {
+      setSelectedCrop(firstMatchedFarmerCrop);
+    }
+  }, [firstMatchedFarmerCrop]);
+
+  const loadFilterOptions = useCallback(async () => {
+    const [crops, states] = await Promise.all([
+      fetchDistinctMarketCrops(),
+      fetchDistinctMarketStates(),
+    ]);
+    setDbCrops(crops);
+    setDbStates(states);
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
     setShowAllRecords(false);
-    const data = await fetchMarketPrices({
-      crop: selectedCrop,
-      state: stateFilter === 'all' ? undefined : stateFilter,
-      limit: 50,
-    });
+    const [data] = await Promise.all([
+      fetchMarketPrices({
+        crop: selectedCrop,
+        state: stateFilter === 'all' ? undefined : stateFilter,
+        limit: 250,
+      }),
+      loadFilterOptions(),
+    ]);
     setResult(data);
     setLoading(false);
-  }, [selectedCrop, stateFilter]);
+  }, [selectedCrop, stateFilter, loadFilterOptions]);
 
   // Load on mount and whenever crop / state changes
   useEffect(() => {
     load();
   }, [load]);
 
-  // Discover stored commodity labels once so sweep-imported crops appear
-  // in the selector without a per-crop frontend change.
-  useEffect(() => {
-    let cancelled = false;
-    fetchDistinctMarketCrops().then((crops) => {
-      if (!cancelled) setDbCrops(crops);
-    });
-    return () => { cancelled = true; };
-  }, []);
-
-  // Filter records by search query (market / district text)
+  // Filter records by search query (market / district / variety / grade text)
   const displayedRecords = (result?.records ?? []).filter(r => {
     if (!searchQuery) return true;
     const q = searchQuery.toLowerCase();
@@ -128,7 +147,9 @@ export const MarketPage: React.FC = () => {
       r.district.toLowerCase().includes(q) ||
       r.state.toLowerCase().includes(q) ||
       (r.canonical_crop ?? r.crop).toLowerCase().includes(q) ||
-      r.crop.toLowerCase().includes(q)
+      r.crop.toLowerCase().includes(q) ||
+      (r.variety ?? '').toLowerCase().includes(q) ||
+      (r.grade ?? '').toLowerCase().includes(q)
     );
   });
 
@@ -136,10 +157,14 @@ export const MarketPage: React.FC = () => {
     ? displayedRecords
     : displayedRecords.slice(0, 10);
 
-  // Unique states in the result for the state filter dropdown
+  // Keep all known DB states in the dropdown even when a specific state is selected.
   const availableStates = Array.from(
-    new Set((result?.records ?? []).map(r => r.state)),
-  ).sort();
+    new Set([
+      ...dbStates,
+      ...(result?.records ?? []).map(r => r.state),
+      ...(stateFilter !== 'all' ? [stateFilter] : []),
+    ]),
+  ).filter(Boolean).sort();
   const allDisplayedRecordsStale = displayedRecords.length > 0 &&
     displayedRecords.every(record => classifyMarketPriceFreshness(record.price_date) === 'stale');
 
@@ -206,7 +231,7 @@ export const MarketPage: React.FC = () => {
                 {matchedFarmerCrops.map(crop => (
                   <button
                     key={crop}
-                    onClick={() => setSelectedCrop(crop)}
+                    onClick={() => handleSelectCrop(crop)}
                     className={`w-full text-left text-xs px-3 py-2 rounded-xl border transition-colors cursor-pointer ${
                       selectedCrop === crop
                         ? 'bg-emerald-600 text-white border-emerald-600'
@@ -229,7 +254,7 @@ export const MarketPage: React.FC = () => {
               {allCropOptions.map(crop => (
                 <button
                   key={crop}
-                  onClick={() => setSelectedCrop(crop)}
+                  onClick={() => handleSelectCrop(crop)}
                   className={`w-full text-left text-xs px-3 py-1.5 rounded-xl transition-colors cursor-pointer ${
                     selectedCrop === crop
                       ? 'bg-slate-800 text-white'
@@ -439,6 +464,7 @@ export const MarketPage: React.FC = () => {
                       <th className="text-left p-3 font-bold text-slate-600">Commodity</th>
                       <th className="text-left p-3 font-bold text-slate-600">Market</th>
                       <th className="text-left p-3 font-bold text-slate-600">District / State</th>
+                      <th className="text-left p-3 font-bold text-slate-600">Variety / Grade</th>
                       <th className="text-right p-3 font-bold text-slate-600">Min (₹)</th>
                       <th className="text-right p-3 font-bold text-slate-600">Modal (₹)</th>
                       <th className="text-right p-3 font-bold text-slate-600">Max (₹)</th>
@@ -452,6 +478,12 @@ export const MarketPage: React.FC = () => {
                         <td className="p-3 text-slate-700">{r.market}</td>
                         <td className="p-3 text-slate-500">
                           {r.district}, {r.state}
+                        </td>
+                        <td className="p-3 text-slate-600">
+                          <div>{r.variety || '—'}</div>
+                          {r.grade && (
+                            <div className="text-[10px] text-slate-400">Grade: {r.grade}</div>
+                          )}
                         </td>
                         <td className="p-3 text-right text-slate-600">
                           {r.min_price != null

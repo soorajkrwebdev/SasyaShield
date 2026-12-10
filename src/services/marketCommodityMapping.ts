@@ -1,19 +1,15 @@
 import type { MarketPriceRecord } from '../types';
 
 export const COMMODITY_ALIASES: Record<string, string[]> = {
-  Arecanut: ['Arecanut', 'Areca nut', 'Betelnut', 'Betel nut', 'Supari', 'Chali', 'Arecanut(Betelnut/Supari)'],
+  Arecanut: ['Arecanut', 'Areca nut', 'Betelnut', 'Betelnuts', 'Betel nut', 'Supari', 'Chali', 'Arecanut(Betelnut/Supari)'],
   Coconut: ['Coconut'],
   Copra: ['Copra'],
-  'Black Pepper': ['Black pepper'],
+  'Black Pepper': ['Black Pepper', 'Black pepper'],
   Banana: ['Banana', 'Banana (Ripe)', 'Banana (Raw)', 'Yelakki', 'Nendran', 'Robusta'],
   Coffee: ['Coffee', 'Coffee Raw', 'Coffee Arabica', 'Coffee Robusta', 'Parchment'],
   Cardamom: ['Cardamom', 'Small Cardamom', 'Green Cardamom'],
   Ginger: ['Ginger', 'Ginger (Green)', 'Fresh Ginger', 'Dry Ginger'],
   Turmeric: ['Turmeric', 'Turmeric (Raw)', 'Turmeric Finger', 'Curcuma'],
-  // Sweep-mode stores raw upstream labels verbatim, so each AGMARKNET variant is
-  // its own key here. Paddy/Ragi grades are intentionally NOT folded into one
-  // another (and Rice is NOT equated with Paddy) until the upstream's exact
-  // strings are confirmed — the sweep import will reveal the true labels first.
   Paddy: ['Paddy'],
   'Paddy(Dhan)(Common)': ['Paddy(Dhan)(Common)'],
   Ragi: ['Ragi'],
@@ -24,9 +20,10 @@ export const COMMODITY_ALIASES: Record<string, string[]> = {
 };
 
 const VERIFIED_SOURCE_LABELS: Record<string, string[]> = {
-  Arecanut: ['Arecanut(Betelnut/Supari)'],
+  Arecanut: ['Arecanut', 'Arecanut(Betelnut/Supari)', 'Betelnuts'],
   Coconut: ['Coconut'],
-  'Black Pepper': ['Black pepper'],
+  Copra: ['Copra'],
+  'Black Pepper': ['Black Pepper', 'Black pepper'],
 };
 
 const SOURCE_TO_CANONICAL = new Map(
@@ -34,6 +31,12 @@ const SOURCE_TO_CANONICAL = new Map(
     sources.map((source) => [source.toLowerCase(), canonical] as const),
   ),
 );
+
+function normalizeDisplayState(rawState: unknown): string {
+  const value = String(rawState ?? '').replace(/\s+/g, ' ').trim();
+  if (value.toLowerCase() === 'keralam') return 'Kerala';
+  return value;
+}
 
 export function getCommoditySearchTerms(cropName: string): string[] {
   const trimmed = cropName.trim();
@@ -47,7 +50,7 @@ export function getCommoditySearchTerms(cropName: string): string[] {
       if (aliases.length === 1 && aliases[0].toLowerCase() === standardName.toLowerCase()) {
         return [standardName];
       }
-      return [standardName, ...aliases];
+      return Array.from(new Set([standardName, ...aliases]));
     }
   }
 
@@ -65,7 +68,7 @@ export function mapMarketPriceRow(row: Record<string, unknown>): MarketPriceReco
     id: String(row.id ?? ''),
     crop,
     canonical_crop: getCanonicalCommodityName(crop),
-    state: String(row.state ?? ''),
+    state: normalizeDisplayState(row.state),
     district: String(row.district ?? ''),
     market: String(row.market ?? ''),
     price_date: String(row.price_date ?? ''),

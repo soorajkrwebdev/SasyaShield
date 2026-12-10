@@ -1,7 +1,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.0';
 import {
-  describeEnvelope,
   normalizeDataGovInResponse,
+  normalizeStateName,
   naturalKey,
   type EnvelopeEvidence,
   type MarketPriceRecord,
@@ -37,7 +37,7 @@ const DEFAULT_STATE_FILTER = 'Karnataka';
 const PAGE_LIMIT = 1000; // verified upper bound the resource supports per page
 const MAX_PAGES_PER_CROP = 10; // pagination safety bound (10k rows/crop max)
 
-const REQUEST_TIMEOUT_MS = 8_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 const TOTAL_TIME_BUDGET_MS = 50_000;
 const REQUEST_SPACING_MS = 150;
 const MAX_TOTAL_REQUESTS = 60;
@@ -46,7 +46,7 @@ const MAX_UPSTREAM_BODY_BYTES = 8_000_000;
 const UPSERT_CHUNK_SIZE = 500;
 
 const RATE_LIMIT_STATUS = 429;
-const RATE_LIMIT_MAX_ATTEMPTS = 3;
+const MAX_RETRY_ATTEMPTS = 3;
 const RATE_LIMIT_BASE_DELAY_MS = 1_000;
 
 // Verified source-label catalog + all-mode list are re-exported from
@@ -59,15 +59,12 @@ const RATE_LIMIT_BASE_DELAY_MS = 1_000;
 // response fields lower-case, which the mapper accepts alongside TitleCase.
 export { COMMODITY_SOURCE_LABELS, ALL_SUPPORTED_COMMODITIES } from '../_shared/marketDataModes.ts';
 
-// Bounded state-wide sweep: fetch Karnataka pages WITHOUT a commodity filter so
-// the upstream returns whatever commodities it holds. Each raw label is stored
-// verbatim (acceptAnyCommodity), so Paddy(Dhan)(Common), Ragi, Onion-with-prices
-// etc. ingest without a per-crop code change. Coconut/Copra stay distinct because
-// each raw label becomes its own `crop` value — nothing is folded.
+// Bounded state-wide sweep: fetch state pages WITHOUT a commodity filter so
+// the upstream returns whatever commodities it holds. Known target aliases
+// (e.g. Arecanut(Betelnut/Supari)) are canonicalized alongside state names
+// (e.g. Keralam -> Kerala), while Coconut and Copra remain distinct.
 // Budget: SWEEP_MAX_PAGES pages x 1000 rows, inside the same time/request guards.
 const SWEEP_MAX_PAGES = 10;
-
-type JsonObject = Record<string, unknown>;
 
 const DATA_GOV_IN_HEADERS = {
   Accept: 'application/json',
@@ -86,13 +83,6 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
   });
 }
-
-function normalizeWhitespace(value: unknown): string | null {
-  if (typeof value !== 'string' && typeof value !== 'number') return null;
-  const normalized = String(value).replace(/\s+/g, ' ').trim();
-  return normalized || null;
-}
-
 
 /**
  * Read a bounded upstream body as raw text so the caller can classify it
@@ -131,15 +121,6 @@ async function readUpstreamBodyText(response: Response, maxBytes: number): Promi
   return new TextDecoder().decode(body);
 }
 
-async function readJsonLimited(response: Response, maxBytes: number): Promise<unknown> {
-  const text = await readUpstreamBodyText(response, maxBytes);
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    throw new Error('Upstream returned invalid JSON.');
-  }
-}
-
 async function readRequestLimited(request: Request): Promise<unknown> {
   const declaredLength = Number(request.headers.get('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BODY_BYTES) {
@@ -158,14 +139,70 @@ async function readRequestLimited(request: Request): Promise<unknown> {
 }
 
 /**
- * Fetch one page of the resource for a single commodity label, retrying on
- * HTTP 429 after a bounded backoff. Returns the raw body plus metadata so the
- * caller classifies it through the shared sweepPipeline helpers (single
- * empty-vs-failure contract for sweep and commodity paths).
- * Throws on transport-level problems (timeout/budget/over-limit/aborted fetch)
- * so the caller treats them as failed ingestion, never silent success.
- * The API key is never included in the returned source URL.
+ * Fetch one upstream data.gov.in page with per-attempt timeout, bounded retries
+ * on HTTP 429, 5xx, or transient transport/timeout errors, and key-redacted URL.
  */
+async function fetchUpstreamPage(
+  params: URLSearchParams,
+  apiKey: string,
+  deadline: number,
+): Promise<{ bodyText: string; status: number; contentType: string | null; sourceUrl: string }> {
+  const url = new URL(`${DATA_GOV_IN_BASE_URL}/resource/${DATA_GOV_IN_RESOURCE_ID}`);
+  url.searchParams.set('api-key', apiKey);
+  // Exact-match keyword filters (see _shared/upstreamQuery.ts): plain
+  // filters[state]/filters[commodity] match the analyzed text field and
+  // silently return zero rows.
+  for (const [key, value] of params) {
+    url.searchParams.set(key, value);
+  }
+  const redactedUrl = url.toString().replace(apiKey, '[REDACTED]');
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('Market ingestion exceeded its overall time budget.');
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), Math.min(REQUEST_TIMEOUT_MS, remaining));
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: DATA_GOV_IN_HEADERS,
+      });
+
+      const retryableStatus = response.status === RATE_LIMIT_STATUS || response.status >= 500;
+      if (retryableStatus && attempt < MAX_RETRY_ATTEMPTS) {
+        const retryAfter = Number(response.headers.get('retry-after'));
+        const backoff = Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 5000)
+          : RATE_LIMIT_BASE_DELAY_MS * attempt;
+        await response.body?.cancel().catch(() => undefined);
+        if (Date.now() + backoff >= deadline) {
+          throw new Error('Market ingestion exceeded its overall time budget.');
+        }
+        await new Promise((resolve) => setTimeout(resolve, backoff));
+        continue;
+      }
+
+      const contentType = response.headers.get('content-type');
+      const bodyText = await readUpstreamBodyText(response, MAX_UPSTREAM_BODY_BYTES);
+      return { bodyText, status: response.status, contentType, sourceUrl: redactedUrl };
+    } catch (error) {
+      lastError = error;
+      if (attempt >= MAX_RETRY_ATTEMPTS) break;
+      const backoff = RATE_LIMIT_BASE_DELAY_MS * attempt;
+      if (Date.now() + backoff >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Upstream request failed.');
+}
+
 async function fetchDataGovInPage(
   apiKey: string,
   commodityLabel: string,
@@ -173,108 +210,24 @@ async function fetchDataGovInPage(
   state: string,
   deadline: number,
 ): Promise<{ bodyText: string; status: number; contentType: string | null; sourceUrl: string }> {
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new Error('Market ingestion exceeded its overall time budget.');
-
-  const url = new URL(`${DATA_GOV_IN_BASE_URL}/resource/${DATA_GOV_IN_RESOURCE_ID}`);
-  url.searchParams.set('api-key', apiKey);
-  // Exact-match keyword filters (see _shared/upstreamQuery.ts): plain
-  // filters[state]/filters[commodity] match the analyzed text field and
-  // silently return zero rows.
-  for (const [key, value] of buildTargetedUpstreamParams({
-    commodity: commodityLabel,
-    state,
-    limit: PAGE_LIMIT,
-    offset,
-  })) {
-    url.searchParams.set(key, value);
-  }
-
-  const redactedUrl = url.toString().replace(apiKey, '[REDACTED]');
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), Math.min(REQUEST_TIMEOUT_MS, remaining));
-  try {
-    let attempt = 0;
-    for (;;) {
-      attempt += 1;
-      const response = await fetch(url, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: DATA_GOV_IN_HEADERS,
-      });
-      if (response.status === RATE_LIMIT_STATUS && attempt < RATE_LIMIT_MAX_ATTEMPTS) {
-        const retryAfter = Number(response.headers.get('retry-after'));
-        const backoff = Number.isFinite(retryAfter) && retryAfter > 0
-          ? Math.min(retryAfter * 1000, 5000)
-          : RATE_LIMIT_BASE_DELAY_MS * attempt;
-        await response.body?.cancel().catch(() => undefined);
-        await new Promise((resolve) => setTimeout(resolve, backoff));
-        continue;
-      }
-      const contentType = response.headers.get('content-type');
-      const bodyText = await readUpstreamBodyText(response, MAX_UPSTREAM_BODY_BYTES);
-      return { bodyText, status: response.status, contentType, sourceUrl: redactedUrl };
-    }
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  return fetchUpstreamPage(
+    buildTargetedUpstreamParams({ commodity: commodityLabel, state, limit: PAGE_LIMIT, offset }),
+    apiKey,
+    deadline,
+  );
 }
 
-/**
- * Fetch one unfiltered state page (no commodity filter) for sweep mode.
- * Same contract as fetchDataGovInPage: raw body + metadata for shared
- * classification, bounded 429 retries, bounded body, redacted source URL.
- */
 async function fetchStateSweepPage(
   apiKey: string,
   offset: number,
   state: string,
   deadline: number,
 ): Promise<{ bodyText: string; status: number; contentType: string | null; sourceUrl: string }> {
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new Error('Market ingestion exceeded its overall time budget.');
-
-  const url = new URL(`${DATA_GOV_IN_BASE_URL}/resource/${DATA_GOV_IN_RESOURCE_ID}`);
-  url.searchParams.set('api-key', apiKey);
-  // Exact-match keyword state filter (see _shared/upstreamQuery.ts).
-  for (const [key, value] of buildSweepUpstreamParams({
-    state,
-    limit: PAGE_LIMIT,
-    offset,
-  })) {
-    url.searchParams.set(key, value);
-  }
-
-  const redactedUrl = url.toString().replace(apiKey, '[REDACTED]');
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), Math.min(REQUEST_TIMEOUT_MS, remaining));
-  try {
-    let attempt = 0;
-    for (;;) {
-      attempt += 1;
-      const response = await fetch(url, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: DATA_GOV_IN_HEADERS,
-      });
-      if (response.status === RATE_LIMIT_STATUS && attempt < RATE_LIMIT_MAX_ATTEMPTS) {
-        const retryAfter = Number(response.headers.get('retry-after'));
-        const backoff = Number.isFinite(retryAfter) && retryAfter > 0
-          ? Math.min(retryAfter * 1000, 5000)
-          : RATE_LIMIT_BASE_DELAY_MS * attempt;
-        await response.body?.cancel().catch(() => undefined);
-        await new Promise((resolve) => setTimeout(resolve, backoff));
-        continue;
-      }
-      const contentType = response.headers.get('content-type');
-      const bodyText = await readUpstreamBodyText(response, MAX_UPSTREAM_BODY_BYTES);
-      return { bodyText, status: response.status, contentType, sourceUrl: redactedUrl };
-    }
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  return fetchUpstreamPage(
+    buildSweepUpstreamParams({ state, limit: PAGE_LIMIT, offset }),
+    apiKey,
+    deadline,
+  );
 }
 
 Deno.serve(async (request: Request) => {
@@ -319,7 +272,7 @@ Deno.serve(async (request: Request) => {
   if ('error' in route) {
     return jsonResponse({ error: route.error }, route.status);
   }
-  const stateFilter = route.state;
+  const stateFilter = normalizeStateName(route.state);
   // `all` plans come pre-resolved from the dispatcher; targeted plans too.
   // Sweep carries no plans — it is handled by the sweep branch below.
   const plans: CommodityPlan[] = route.route === 'sweep' ? [] : route.plans;
@@ -343,21 +296,6 @@ Deno.serve(async (request: Request) => {
 
   try {
     if (body.mode === 'sweep') {
-      // State-wide sweep: no commodity filter. Each page's raw labels are stored
-      // verbatim via acceptAnyCommodity, so every valid Karnataka commodity the
-      // upstream holds is captured without per-crop code changes. Pagination is
-      // bounded (SWEEP_MAX_PAGES) and the response reports pages_read +
-      // pagination complete|truncated so callers never assume full coverage.
-      // Coconut vs Copra stay distinct (separate `crop` values, nothing folded);
-      // Onion placeholder rows are still rejected by the 65535 sentinel.
-      // Empty sweeps stay diagnosable: the first page's redacted envelope
-      // evidence (HTTP status, content type, upstream total/count, envelope
-      // field names — no API key) is surfaced as upstream_evidence so a
-      // zero-row result can be separated from an unreadable failure.
-      // Classification/aggregation run through the pure sweepPipeline helpers
-      // (shared with offline regression tests); the handler only performs the
-      // fetch and the final upsert. Any upstream failure throws -> ok:false,
-      // and the upsert is gated on every page classifying successfully.
       let offset = 0;
       let pagesRead = 0;
       let complete = false;
@@ -380,12 +318,7 @@ Deno.serve(async (request: Request) => {
         requestCount += 1;
         lastRequestAt = Date.now();
 
-        const raw = await fetchStateSweepPage(apiKey, offset, stateFilter, deadline) as {
-          bodyText: string;
-          status: number;
-          contentType: string | null;
-          sourceUrl: string;
-        };
+        const raw = await fetchStateSweepPage(apiKey, offset, stateFilter, deadline);
         pagesRead += 1;
         if (raw.sourceUrl) sourceUrls.add(raw.sourceUrl);
         const outcome = classifyUpstreamPage({
@@ -422,11 +355,6 @@ Deno.serve(async (request: Request) => {
       if (!canUpsertSweepResults(sweepOutcomes)) {
         throw new Error(`data.gov.in state sweep "${stateFilter}" could not be interpreted.`);
       }
-      // Per-commodity breakdown: one entry per real upstream label actually
-      // stored (verbatim, never folded), plus one honest empty entry when the
-      // sweep stored nothing. Totals (input_rows/records/duplicates/
-      // rejection_counts) agree with the top-level aggregates, and pagination
-      // reports complete|truncated.
       const commodityEntries = aggregateSweepCommodities(labelCounts);
       if (commodityEntries.length === 0) {
         perCrop.push({
@@ -460,77 +388,77 @@ Deno.serve(async (request: Request) => {
         }
       }
     } else {
-    for (const plan of plans) {
-      const planRecords: MarketPriceRecord[] = [];
-      const planRejections: Record<string, number> = {};
-      let planInput = 0;
-      let planDuplicates = 0;
+      for (const plan of plans) {
+        const planRecords: MarketPriceRecord[] = [];
+        const planRejections: Record<string, number> = {};
+        let planInput = 0;
+        let planDuplicates = 0;
 
-      for (const label of plan.labels) {
-        let offset = 0;
-        let page = 0;
-        for (;;) {
-          if (page >= MAX_PAGES_PER_CROP) break;
-          await waitForSpacing();
-          if (requestCount >= MAX_TOTAL_REQUESTS) throw new Error('data.gov.in request limit reached.');
-          requestCount += 1;
-          lastRequestAt = Date.now();
+        for (const label of plan.labels) {
+          let offset = 0;
+          let page = 0;
+          for (;;) {
+            if (page >= MAX_PAGES_PER_CROP) break;
+            await waitForSpacing();
+            if (requestCount >= MAX_TOTAL_REQUESTS) throw new Error('data.gov.in request limit reached.');
+            requestCount += 1;
+            lastRequestAt = Date.now();
 
-          const raw = await fetchDataGovInPage(apiKey, label, offset, stateFilter, deadline);
-          page += 1;
-          if (raw.sourceUrl) sourceUrls.add(raw.sourceUrl);
-          const outcome = classifyUpstreamPage({
-            status: raw.status,
-            contentType: raw.contentType,
-            bodyText: raw.bodyText,
-            redactedSourceUrl: raw.sourceUrl,
-            context: `commodity "${label}"`,
-          });
-          if (outcome.kind === 'failure') {
-            throw new Error(outcome.message);
-          }
-          const payload = outcome.payload;
-
-          const mapped = normalizeDataGovInResponse(payload, {
-            crop: plan.canonical,
-            aliases: plan.labels,
-            state: stateFilter,
-            sourceUrl: raw.sourceUrl,
-            fetchedAt,
-          });
-          planInput += mapped.input_rows;
-          for (const rec of mapped.records) {
-            // Drop cross-page duplicates before the upsert so one natural key
-            // is stored exactly once per ingestion run.
-            const key = naturalKey(rec);
-            if (seenNaturalKeys.has(key)) {
-              planDuplicates += 1;
-              continue;
+            const raw = await fetchDataGovInPage(apiKey, label, offset, stateFilter, deadline);
+            page += 1;
+            if (raw.sourceUrl) sourceUrls.add(raw.sourceUrl);
+            const outcome = classifyUpstreamPage({
+              status: raw.status,
+              contentType: raw.contentType,
+              bodyText: raw.bodyText,
+              redactedSourceUrl: raw.sourceUrl,
+              context: `commodity "${label}"`,
+            });
+            if (outcome.kind === 'failure') {
+              throw new Error(outcome.message);
             }
-            seenNaturalKeys.add(key);
-            planRecords.push(rec);
-          }
-          for (const [reason, n] of Object.entries(mapped.rejection_counts)) {
-            planRejections[reason] = (planRejections[reason] ?? 0) + n;
-            rejectionCounts[reason] = (rejectionCounts[reason] ?? 0) + n;
-          }
+            const payload = outcome.payload;
 
-          if (outcome.lastPage) break; // last page reached
-          offset += PAGE_LIMIT;
+            const mapped = normalizeDataGovInResponse(payload, {
+              crop: plan.canonical,
+              aliases: plan.labels,
+              state: stateFilter,
+              sourceUrl: raw.sourceUrl,
+              fetchedAt,
+            });
+            planInput += mapped.input_rows;
+            for (const rec of mapped.records) {
+              // Drop cross-page duplicates before the upsert so one natural key
+              // is stored exactly once per ingestion run.
+              const key = naturalKey(rec);
+              if (seenNaturalKeys.has(key)) {
+                planDuplicates += 1;
+                continue;
+              }
+              seenNaturalKeys.add(key);
+              planRecords.push(rec);
+            }
+            for (const [reason, n] of Object.entries(mapped.rejection_counts)) {
+              planRejections[reason] = (planRejections[reason] ?? 0) + n;
+              rejectionCounts[reason] = (rejectionCounts[reason] ?? 0) + n;
+            }
+
+            if (outcome.lastPage) break; // last page reached
+            offset += PAGE_LIMIT;
+          }
         }
-      }
 
-      inputRows += planInput;
-      duplicates += planDuplicates;
-      records.push(...planRecords);
-      perCrop.push({
-        crop: plan.canonical,
-        labels: plan.labels,
-        input_rows: planInput,
-        records: planRecords.length,
-        duplicates: planDuplicates,
-        rejection_counts: planRejections,
-      });
+        inputRows += planInput;
+        duplicates += planDuplicates;
+        records.push(...planRecords);
+        perCrop.push({
+          crop: plan.canonical,
+          labels: plan.labels,
+          input_rows: planInput,
+          records: planRecords.length,
+          duplicates: planDuplicates,
+          rejection_counts: planRejections,
+        });
       }
     }
   } catch (error) {

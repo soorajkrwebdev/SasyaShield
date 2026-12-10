@@ -1,0 +1,162 @@
+name: Market Data Sync
+
+on:
+  schedule:
+    # Twice daily in IST (UTC+5:30): 14:30 IST and 19:00 IST
+    # data.gov.in resource 9ef84268-d588-465a-a308-a864a43d0070 is a rolling
+    # current-day feed, so running afternoon + evening captures late mandis.
+    - cron: "0 9 * * *"
+    - cron: "30 13 * * *"
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "Comma-separated upstream state names to sweep"
+        required: false
+        default: "Karnataka,Keralam"
+
+permissions: {}
+
+concurrency:
+  group: market-data-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run market-data sweep for Karnataka and Kerala
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          INPUT_STATES: ${{ github.event.inputs.states || 'Karnataka,Keralam' }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+
+          const rawUrl = (process.env.SUPABASE_URL ?? '').trim().replace(/\/+$/, '');
+          const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim();
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+
+          if (!rawUrl || !serviceKey) {
+            console.error('Missing required GitHub secrets: SUPABASE_URL and/or SUPABASE_SERVICE_ROLE_KEY.');
+            process.exit(1);
+          }
+
+          const states = (process.env.INPUT_STATES ?? 'Karnataka,Keralam')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+          const endpoint = `${rawUrl}/functions/v1/market-data`;
+          const maxAttempts = 3;
+          const requestTimeoutMs = 90_000;
+
+          function redact(text) {
+            return String(text ?? '')
+              .replaceAll(serviceKey, '[REDACTED]')
+              .replace(/(api[-_]?key=|Bearer\s+)[^\s"'&]+/gi, '$1[REDACTED]');
+          }
+
+          async function sleep(ms) {
+            await new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          async function syncState(state) {
+            let lastError = 'Unknown error';
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              try {
+                const res = await fetch(endpoint, {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${serviceKey}`,
+                    apikey: serviceKey,
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify({ mode: 'sweep', state }),
+                  signal: AbortSignal.timeout(requestTimeoutMs),
+                });
+
+                const text = await res.text();
+                let body = null;
+                try {
+                  body = JSON.parse(text);
+                } catch {
+                  body = { raw: redact(text.slice(0, 300)) };
+                }
+
+                const retryable = res.status === 429 || res.status >= 500;
+                if (retryable && attempt < maxAttempts) {
+                  const retryAfter = Number(res.headers.get('retry-after'));
+                  const backoffMs = Number.isFinite(retryAfter) && retryAfter > 0
+                    ? Math.min(retryAfter * 1000, 30_000)
+                    : 5_000 * attempt;
+                  console.warn(`[${state}] attempt ${attempt} HTTP ${res.status}; retrying in ${backoffMs}ms`);
+                  await sleep(backoffMs);
+                  continue;
+                }
+
+                if (!res.ok || !body?.ok) {
+                  lastError = `HTTP ${res.status}: ${redact(body?.error ?? JSON.stringify(body))}`;
+                  if (attempt < maxAttempts && retryable) continue;
+                  throw new Error(lastError);
+                }
+
+                return {
+                  state: body.state ?? state,
+                  fetched_at: body.fetched_at ?? null,
+                  input_rows: body.input_rows ?? 0,
+                  records: body.records ?? 0,
+                  stored: body.stored ?? 0,
+                  duplicates: body.duplicates ?? 0,
+                  requests: body.requests ?? 0,
+                  rejection_counts: body.rejection_counts ?? {},
+                  top_crops: Array.isArray(body.crops) ? body.crops.slice(0, 10) : [],
+                };
+              } catch (err) {
+                lastError = redact(err instanceof Error ? err.message : String(err));
+                if (attempt < maxAttempts) {
+                  const backoffMs = 5_000 * attempt;
+                  console.warn(`[${state}] attempt ${attempt} failed (${lastError}); retrying in ${backoffMs}ms`);
+                  await sleep(backoffMs);
+                  continue;
+                }
+              }
+            }
+            throw new Error(`[${state}] failed after ${maxAttempts} attempts: ${lastError}`);
+          }
+
+          const results = [];
+          const failures = [];
+          for (const state of states) {
+            try {
+              const res = await syncState(state);
+              results.push(res);
+              console.log(JSON.stringify(res, null, 2));
+            } catch (err) {
+              const msg = redact(err instanceof Error ? err.message : String(err));
+              failures.push(msg);
+              console.error(msg);
+            }
+          }
+
+          if (summaryPath) {
+            const lines = [
+              '## Market Data Sync Results',
+              '',
+              '| State | Fetched At | Input Rows | Valid Records | Stored | Duplicates | Requests |',
+              '| --- | --- | ---: | ---: | ---: | ---: | ---: |',
+              ...results.map((r) =>
+                `| ${r.state} | ${r.fetched_at ?? '—'} | ${r.input_rows} | ${r.records} | ${r.stored} | ${r.duplicates} | ${r.requests} |`,
+              ),
+            ];
+            if (failures.length > 0) {
+              lines.push('', '### Failures', ...failures.map((f) => `- ${f}`));
+            }
+            fs.appendFileSync(summaryPath, lines.join('\n') + '\n');
+          }
+
+          if (failures.length > 0) {
+            process.exit(1);
+          }
+          EOF

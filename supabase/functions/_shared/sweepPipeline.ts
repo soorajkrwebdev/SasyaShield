@@ -175,6 +175,7 @@ export function foldSweepPage(
   const mapped = normalizeDataGovInResponse(page.payload, {
     crop: 'sweep',
     acceptAnyCommodity: true,
+    canonicalizeCommodity: true,
     state: options.state,
     sourceUrl: options.sourceUrl,
     fetchedAt: options.fetchedAt,

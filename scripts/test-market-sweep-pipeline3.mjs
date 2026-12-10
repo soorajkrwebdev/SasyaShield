@@ -8,8 +8,9 @@ import test from 'node:test';
 import {
   aggregateSweepCommodities,
   canUpsertSweepResults,
+  foldSweepPage,
 } from '../supabase/functions/_shared/sweepPipeline.ts';
-import { describeEnvelope } from '../supabase/functions/_shared/dataGovInMapping.ts';
+import { describeEnvelope, naturalKey } from '../supabase/functions/_shared/dataGovInMapping.ts';
 import { resolveIngestionPlan } from '../supabase/functions/_shared/marketDataModes.ts';
 import {
   FETCHED_AT,
@@ -111,4 +112,21 @@ test('source dates stay distinct from fetch timestamps in mapped records', () =>
   assert.equal(agg.records[0].price_date, '2026-10-09');
   assert.equal(agg.records[0].fetched_at, FETCHED_AT);
   assert.notEqual(agg.records[0].price_date, agg.records[0].fetched_at);
+});
+
+test('sweep mode canonicalizes Arecanut, normalizes Keralam->Kerala, and prevents duplicates', () => {
+  const outcome = classify(envelope([
+    row({ state: 'Keralam', district: 'Kasargod', market: 'Manjeswaram Market', commodity: 'Arecanut(Betelnut/Supari)', min_price: 47000, max_price: 47200, modal_price: 47100 }),
+    row({ state: 'Kerala', district: 'Kasargod', market: 'Manjeswaram Market', commodity: 'Arecanut', min_price: 47000, max_price: 47200, modal_price: 47100 }),
+    row({ state: 'Keralam', district: 'Kannur', market: 'Payyannur Market', commodity: 'Copra', min_price: 13900, max_price: 14100, modal_price: 14000 }),
+    row({ state: 'Keralam', district: 'Kozhikode(Calicut)', market: 'Mukkom Market', commodity: 'Coconut', min_price: 5000, max_price: 5500, modal_price: 5200 }),
+  ]));
+  assert.equal(outcome.kind, 'page');
+  const agg = { records: [], seenNaturalKeys: new Set(), labelCounts: {}, inputRows: 0, duplicates: 0, rejectionCounts: {} };
+  foldSweepPage(agg, outcome, { state: 'Kerala', sourceUrl: 'https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070', fetchedAt: FETCHED_AT }, naturalKey);
+  assert.equal(agg.records.length, 3);
+  assert.equal(agg.duplicates, 1);
+  assert.equal(agg.records[0].state, 'Kerala');
+  assert.equal(agg.records[0].crop, 'Arecanut');
+  assert.deepEqual(aggregateSweepCommodities(agg.labelCounts).map((e) => e.crop).sort(), ['Arecanut', 'Coconut', 'Copra']);
 });

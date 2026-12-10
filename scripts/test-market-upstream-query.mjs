@@ -52,7 +52,15 @@ test('verified catalog labels pass through verbatim', () => {
   );
 });
 
-test('query builders never include credentials', () => {
+test('query builders map Kerala to upstream Keralam and never include credentials', () => {
+  assert.equal(
+    buildSweepUpstreamParams({ state: 'Kerala', limit: 1000, offset: 0 }).get('filters[state.keyword]'),
+    'Keralam',
+  );
+  assert.equal(
+    buildSweepUpstreamParams({ state: 'Keralam', limit: 1000, offset: 0 }).get('filters[state.keyword]'),
+    'Keralam',
+  );
   for (const params of [
     buildSweepUpstreamParams({ state: 'Karnataka', limit: 1, offset: 0 }),
     buildTargetedUpstreamParams({ commodity: 'Coconut', state: 'Karnataka', limit: 1, offset: 0 }),

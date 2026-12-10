@@ -5,7 +5,7 @@ import {
   parseMarketPriceDate,
   MARKET_PRICE_RECENT_MAX_AGE_DAYS,
 } from '../src/services/marketFreshness.ts';
-import { maxIsoTimestamp } from '../src/services/marketResultSummary.ts';
+import { computeMarketPriceTrend, maxIsoTimestamp } from '../src/services/marketResultSummary.ts';
 
 // ── Freshness labeling ────────────────────────────────────────────────────────
 
@@ -76,5 +76,50 @@ test('a dataset with newer records is reported recent, not stale', () => {
   assert.equal(
     classifyMarketPriceFreshness(latestSourcePriceDate, new Date('2026-10-12T12:00:00Z')),
     'recent',
+  );
+});
+
+// ── Date-based trend calculation ──────────────────────────────────────────────
+
+test('same-date records across different markets or varieties yield insufficient_data', () => {
+  const trend = computeMarketPriceTrend([
+    { price_date: '2026-12-10', modal_price: 46000, market: 'Sirsi APMC', variety: 'Rashi', grade: 'FAQ' },
+    { price_date: '2026-12-10', modal_price: 36000, market: 'Honnavar APMC', variety: 'Hosa Chali', grade: 'Local' },
+  ]);
+  assert.equal(trend, 'insufficient_data');
+});
+
+test('trend compares latest reporting date against previous distinct reporting date', () => {
+  assert.equal(
+    computeMarketPriceTrend([
+      { price_date: '2026-12-10', modal_price: 48000, market: 'Sirsi APMC', variety: 'Rashi', grade: 'FAQ' },
+      { price_date: '2026-12-09', modal_price: 45000, market: 'Sirsi APMC', variety: 'Rashi', grade: 'FAQ' },
+      { price_date: '2026-12-09', modal_price: 70000, market: 'Honnavar APMC', variety: 'Other', grade: 'FAQ' },
+    ]),
+    'up',
+  );
+  assert.equal(
+    computeMarketPriceTrend([
+      { price_date: '2026-12-10', modal_price: 42000, market: 'Sirsi APMC', variety: 'Rashi', grade: 'FAQ' },
+      { price_date: '2026-12-09', modal_price: 45000, market: 'Sirsi APMC', variety: 'Rashi', grade: 'FAQ' },
+    ]),
+    'down',
+  );
+  assert.equal(
+    computeMarketPriceTrend([
+      { price_date: '2026-12-10', modal_price: 45200, market: 'Sirsi APMC', variety: 'Rashi', grade: 'FAQ' },
+      { price_date: '2026-12-09', modal_price: 45000, market: 'Sirsi APMC', variety: 'Rashi', grade: 'FAQ' },
+    ]),
+    'stable',
+  );
+});
+
+test('trend falls back to daily mean when markets differ across consecutive reporting dates', () => {
+  assert.equal(
+    computeMarketPriceTrend([
+      { price_date: '2026-12-10', modal_price: 6000, market: 'Mukkom Market', variety: 'Other', grade: 'FAQ' },
+      { price_date: '2026-12-09', modal_price: 5000, market: 'Payyannur Market', variety: 'Other', grade: 'FAQ' },
+    ]),
+    'up',
   );
 });

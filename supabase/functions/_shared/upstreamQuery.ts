@@ -41,10 +41,20 @@ function baseParams(limit: number, offset: number): URLSearchParams {
   return params;
 }
 
+/**
+ * Resolve upstream data.gov.in state filter spellings for a canonical state.
+ * Currently OGD uses "Keralam" for Kerala (returning 0 rows for "Kerala").
+ */
+export function resolveUpstreamStateFilter(state: string): string {
+  const normalized = state.replace(/\s+/g, ' ').trim();
+  if (normalized.toLowerCase() === 'kerala') return 'Keralam';
+  return normalized;
+}
+
 /** Query params for one unfiltered state sweep page (no commodity filter). */
 export function buildSweepUpstreamParams(args: SweepQueryArgs): URLSearchParams {
   const params = baseParams(args.limit, args.offset);
-  params.set(STATE_FILTER_KEY, args.state);
+  params.set(STATE_FILTER_KEY, resolveUpstreamStateFilter(args.state));
   return params;
 }
 
@@ -52,6 +62,6 @@ export function buildSweepUpstreamParams(args: SweepQueryArgs): URLSearchParams 
 export function buildTargetedUpstreamParams(args: TargetedQueryArgs): URLSearchParams {
   const params = baseParams(args.limit, args.offset);
   params.set(COMMODITY_FILTER_KEY, args.commodity);
-  params.set(STATE_FILTER_KEY, args.state);
+  params.set(STATE_FILTER_KEY, resolveUpstreamStateFilter(args.state));
   return params;
 }

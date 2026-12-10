@@ -214,17 +214,17 @@ test('rows missing district or market are rejected', () => {
 
 // ── The three target crops + aliases (Betelnut / Supari) ───────────────────────
 
-test('Arecanut maps the verified source label and its Betelnut/Supari aliases', () => {
+test('Arecanut maps the verified source label and canonical/Betelnut aliases', () => {
   const label = 'Arecanut(Betelnut/Supari)';
   const aliases = getCommoditySearchTerms('Arecanut');
-  assert.deepEqual(aliases, ['Arecanut(Betelnut/Supari)']);
+  assert.deepEqual(aliases, ['Arecanut', 'Arecanut(Betelnut/Supari)', 'Betelnuts']);
 
   const result = mapRows(
     [{ state: 'Karnataka', district: 'Shimoga', market: 'Shimoga', commodity: label, variety: 'Other', grade: 'FAQ', arrival_date: '09/10/2026', min_price: 40000, max_price: 46000, modal_price: 43000 }],
-    { crop: label, aliases },
+    { crop: 'Arecanut', aliases },
   );
   assert.equal(result.records.length, 1);
-  assert.equal(result.records[0].crop, label);
+  assert.equal(result.records[0].crop, 'Arecanut');
   assert.equal(result.records[0].modal_price, 43000);
   assert.equal(result.records[0].price_date, '2026-10-09');
 });
@@ -239,7 +239,7 @@ test('Coconut maps the verified source label', () => {
 
 test('Black Pepper maps the verified lower-case "Black pepper" source label', () => {
   const aliases = getCommoditySearchTerms('Black Pepper');
-  assert.deepEqual(aliases, ['Black pepper']);
+  assert.deepEqual(aliases, ['Black Pepper', 'Black pepper']);
   const result = mapRows(
     [{ state: 'Karnataka', district: 'Chikkamagaluru', market: 'Mudigere APMC', commodity: 'Black pepper', variety: 'Black Pepper', grade: null, arrival_date: '09/10/2026', min_price: 35200, max_price: 69500, modal_price: 48850 }],
     { crop: 'Black pepper', aliases },

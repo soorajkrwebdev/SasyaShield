@@ -117,7 +117,7 @@ test('TitleCase field names (TitleCase request filter) map identically', () => {
 
 test('Arecanut(Betelnut/Supari) is accepted via the Betelnut/Supari alias family', () => {
   const result = normalizeDataGovInResponse(
-    { records: [record({ commodity: ARECANUT, modal_price: 43000 })] },
+    { records: [record({ commodity: ARECANUT, min_price: 40000, max_price: 46000, modal_price: 43000 })] },
     options(ARECANUT, { aliases: [ARECANUT, 'Arecanut', 'Betelnut', 'Supari'] }),
   );
   assert.equal(result.records.length, 1);
@@ -137,7 +137,7 @@ test('Coconut is accepted and Copra is not folded into Coconut', () => {
 
 test('Black pepper is accepted and rejected labels do not leak in', () => {
   const pepper = normalizeDataGovInResponse(
-    { records: [record({ commodity: BLACK_PEPPER, modal_price: 48850 })] },
+    { records: [record({ commodity: BLACK_PEPPER, min_price: 35200, max_price: 69500, modal_price: 48850 })] },
     options(BLACK_PEPPER),
   );
   assert.equal(pepper.records.length, 1);

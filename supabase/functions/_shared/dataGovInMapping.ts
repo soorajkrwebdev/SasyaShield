@@ -144,17 +144,60 @@ export type DataGovInMappingOptions = {
   unit?: string;
   /**
    * When true, accept ANY non-sentinel commodity label (dynamic discovery mode).
-   * The raw upstream label is then stored verbatim in `crop` instead of options.crop,
-   * so no per-crop code change is ever needed for new commodities.
+   * Known aliases (e.g. Arecanut(Betelnut/Supari)) can be canonicalized when
+   * `canonicalizeCommodity` is also enabled; otherwise the raw upstream label
+   * is stored verbatim in `crop`.
    * Strict validation (district/market/date/prices/sentinel) still applies.
    * Explicitly incompatible with IGNORE placeholder handling: Onion rows are still
    * gated by the 65535 sentinel (see below), never stored blindly.
    */
   acceptAnyCommodity?: boolean;
+  /**
+   * When true in acceptAnyCommodity mode, normalize recognized commodity
+   * aliases (e.g. Arecanut(Betelnut/Supari) -> Arecanut, Black pepper ->
+   * Black pepper) while keeping Coconut and Copra separate.
+   */
+  canonicalizeCommodity?: boolean;
 };
 
 const SOURCE_NAME = 'data.gov.in / AGMARKNET (Current Daily Price)';
 const PRICE_UNIT = 'INR/quintal';
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+const STATE_ALIASES: Record<string, string> = {
+  keralam: 'Kerala',
+  kerala: 'Kerala',
+};
+
+const COMMODITY_CANONICAL_NAMES: Record<string, string> = {
+  arecanut: 'Arecanut',
+  'arecanut(betelnut/supari)': 'Arecanut',
+  'areca nut': 'Arecanut',
+  betelnut: 'Arecanut',
+  betelnuts: 'Arecanut',
+  'betel nut': 'Arecanut',
+  supari: 'Arecanut',
+  'black pepper': 'Black pepper',
+  coconut: 'Coconut',
+  copra: 'Copra',
+};
+
+export function normalizeStateName(value: string): string {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return STATE_ALIASES[normalized.toLowerCase()] ?? normalized;
+}
+
+export function canonicalizeCommodityName(value: string): string {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return COMMODITY_CANONICAL_NAMES[normalized.toLowerCase()] ?? normalized;
+}
+
+function getIstDateString(isoTimestamp: string): string {
+  const utcMs = new Date(isoTimestamp).getTime();
+  return new Date(utcMs + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
 
 // Known catch-all row in the feed (Onion / 65535) that carries no usable price.
 // Only rows carrying the 65535 sentinel in ANY price field are dropped — genuine
@@ -279,12 +322,13 @@ export function normalizeDataGovInResponse(
   }
 
   const fetchedAt = options.fetchedAt;
+  const maxAllowedDateIst = getIstDateString(fetchedAt);
   const sourceName = options.sourceName ?? SOURCE_NAME;
   const unit = options.unit ?? PRICE_UNIT;
   const aliases = new Set(
     (options.aliases ?? [options.crop]).map((alias) => alias.trim().toLowerCase()),
   );
-  const stateFilter = options.state ? options.state.trim().toLowerCase() : null;
+  const stateFilter = options.state ? normalizeStateName(options.state).toLowerCase() : null;
 
   const records: MarketPriceRecord[] = [];
   const rejectedRows: MappingRejection[] = [];
@@ -320,7 +364,8 @@ export function normalizeDataGovInResponse(
       continue;
     }
 
-    const state = normalizeWhitespace(readField(rowValue, 'state'));
+    const rawState = normalizeWhitespace(readField(rowValue, 'state'));
+    const state = rawState ? normalizeStateName(rawState) : null;
     if (stateFilter && (!state || state.toLowerCase() !== stateFilter)) {
       reject('state_mismatch');
       continue;
@@ -333,6 +378,7 @@ export function normalizeDataGovInResponse(
 
     const priceDate = parseDataGovInDate(readField(rowValue, 'arrival_date'));
     if (!priceDate) { reject('invalid_arrival_date'); continue; }
+    if (priceDate > maxAllowedDateIst) { reject('future_arrival_date'); continue; }
 
     const minPrice = toPrice(readField(rowValue, 'min_price'));
     const maxPrice = toPrice(readField(rowValue, 'max_price'));
@@ -346,9 +392,21 @@ export function normalizeDataGovInResponse(
       reject('ignored_price_sentinel');
       continue;
     }
+    if (minPrice <= 0 || maxPrice <= 0 || modalPrice <= 0) {
+      reject('nonpositive_price');
+      continue;
+    }
+    if (minPrice > maxPrice || modalPrice < minPrice || modalPrice > maxPrice) {
+      reject('invalid_price_range');
+      continue;
+    }
+
+    const resolvedCrop = acceptAny && commodity
+      ? (options.canonicalizeCommodity ? canonicalizeCommodityName(commodity) : commodity)
+      : options.crop;
 
     records.push({
-      crop: acceptAny && commodity ? commodity : options.crop,
+      crop: resolvedCrop,
       state: state ?? '',
       district,
       market,

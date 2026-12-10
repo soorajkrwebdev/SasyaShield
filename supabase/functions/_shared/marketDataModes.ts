@@ -17,6 +17,7 @@
 export const COMMODITY_SOURCE_LABELS: Record<string, string[]> = {
   arecanut: ['Arecanut(Betelnut/Supari)'],
   coconut: ['Coconut'],
+  copra: ['Copra'],
   'black pepper': ['Black pepper'],
 };
 

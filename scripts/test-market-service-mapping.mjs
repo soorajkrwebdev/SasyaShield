@@ -10,9 +10,11 @@ import {
   parseMarketPriceDate,
 } from '../src/services/marketFreshness.ts'
 
-test('Arecanut request queries its exact source label and canonicalizes separately', () => {
-  assert.deepEqual(getCommoditySearchTerms('Arecanut'), ['Arecanut(Betelnut/Supari)'])
+test('Arecanut request queries both canonical and source labels and canonicalizes consistently', () => {
+  assert.deepEqual(getCommoditySearchTerms('Arecanut'), ['Arecanut', 'Arecanut(Betelnut/Supari)', 'Betelnuts'])
   assert.equal(getCanonicalCommodityName('Arecanut(Betelnut/Supari)'), 'Arecanut')
+  assert.equal(getCanonicalCommodityName('Arecanut'), 'Arecanut')
+  assert.equal(getCanonicalCommodityName('Betelnuts'), 'Arecanut')
 })
 
 test('Coconut does not include Copra', () => {
@@ -21,9 +23,10 @@ test('Coconut does not include Copra', () => {
   assert.equal(getCanonicalCommodityName('Copra'), 'Copra')
 })
 
-test('Black Pepper queries only the verified source label', () => {
-  assert.deepEqual(getCommoditySearchTerms('Black Pepper'), ['Black pepper'])
+test('Black Pepper queries verified source labels consistently', () => {
+  assert.deepEqual(getCommoditySearchTerms('Black Pepper'), ['Black Pepper', 'Black pepper'])
   assert.equal(getCanonicalCommodityName('Black pepper'), 'Black Pepper')
+  assert.equal(getCanonicalCommodityName('Black Pepper'), 'Black Pepper')
   assert.deepEqual(getCommoditySearchTerms('Pepper garbled'), ['Pepper garbled'])
   assert.deepEqual(getCommoditySearchTerms('Pepper ungarbled'), ['Pepper ungarbled'])
   assert.equal(getCanonicalCommodityName('Pepper garbled'), 'Pepper garbled')
@@ -89,6 +92,21 @@ test('missing, invalid, and future price dates are unknown', () => {
   assert.equal(classifyMarketPriceFreshness('2026-02-30', now), 'unknown')
   assert.equal(classifyMarketPriceFreshness('2026-10-05', now), 'unknown')
   assert.equal(parseMarketPriceDate('2026-10-05')?.toISOString(), '2026-10-05T00:00:00.000Z')
+})
+
+test('Keralam state normalizes to Kerala in mapMarketPriceRow', () => {
+  const record = mapMarketPriceRow({
+    id: 'row-kl',
+    crop: 'Coconut',
+    state: 'Keralam',
+    district: 'Kozhikode(Calicut)',
+    market: 'Mukkom Market',
+    price_date: '2026-12-10',
+    min_price: 5000,
+    max_price: 5500,
+    modal_price: 5200,
+  })
+  assert.equal(record.state, 'Kerala')
 })
 
 test('fetched_at does not override an old price_date', () => {

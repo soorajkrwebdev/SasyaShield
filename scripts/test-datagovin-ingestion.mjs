@@ -277,3 +277,38 @@ test('all rows failing validation yields zero records with rejection counts', ()
   assert.equal(result.records.length, 0);
   assert.equal(result.rejection_counts.invalid_arrival_date, 1);
 });
+
+test('zero prices, invalid price ranges, and future arrival dates are rejected', () => {
+  const zero = map([coconutRecord({ Modal_Price: 0 })], { crop: 'Coconut' });
+  assert.equal(zero.records.length, 0);
+  assert.equal(zero.rejection_counts.nonpositive_price, 1);
+
+  const inverted = map([coconutRecord({ Min_Price: 7000, Max_Price: 6000, Modal_Price: 6500 })], { crop: 'Coconut' });
+  assert.equal(inverted.records.length, 0);
+  assert.equal(inverted.rejection_counts.invalid_price_range, 1);
+
+  const future = map([coconutRecord({ Arrival_Date: '14/10/2026' })], { crop: 'Coconut' });
+  assert.equal(future.records.length, 0);
+  assert.equal(future.rejection_counts.future_arrival_date, 1);
+});
+
+test('Keralam normalizes to Kerala in sweep and targeted ingestion', () => {
+  const kl = map(
+    [{
+      state: 'Keralam',
+      district: 'Kasargod',
+      market: 'Manjeswaram Market',
+      commodity: 'Arecanut(Betelnut/Supari)',
+      variety: 'Other',
+      grade: 'FAQ',
+      arrival_date: '12/10/2026',
+      min_price: 47000,
+      max_price: 47200,
+      modal_price: 47100,
+    }],
+    { crop: 'sweep', acceptAnyCommodity: true, canonicalizeCommodity: true, state: 'Kerala' },
+  );
+  assert.equal(kl.records.length, 1);
+  assert.equal(kl.records[0].state, 'Kerala');
+  assert.equal(kl.records[0].crop, 'Arecanut');
+});
