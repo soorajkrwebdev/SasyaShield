@@ -1,0 +1,85 @@
+name: Test data.gov.in Connectivity
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  connectivity-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test DNS and HTTPS connectivity to api.data.gov.in
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TARGET_URL="https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070"
+
+          echo "=== DNS Resolution: api.data.gov.in ==="
+          DNS_A="<unavailable>"
+          DNS_AAAA="<unavailable>"
+          if command -v dig >/dev/null 2>&1; then
+            DNS_A="$(dig +short api.data.gov.in A | tr '\n' ' ' | xargs || true)"
+            DNS_AAAA="$(dig +short api.data.gov.in AAAA | tr '\n' ' ' | xargs || true)"
+            echo "A records: ${DNS_A:-<none>}"
+            echo "AAAA records: ${DNS_AAAA:-<none>}"
+          fi
+          GETENT_OUT="$(getent ahosts api.data.gov.in || true)"
+          if [ -n "$GETENT_OUT" ]; then
+            echo "$GETENT_OUT"
+          else
+            echo "getent ahosts failed to resolve api.data.gov.in"
+          fi
+
+          echo ""
+          echo "=== HTTPS Connectivity Test ==="
+          TMP_ERR="$(mktemp)"
+          set +e
+          CURL_METRICS="$(curl -sS -o /dev/null \
+            --connect-timeout 20 \
+            --max-time 30 \
+            -A "SmartFarm2.0-ConnectivityTest/1.0" \
+            -w "%{http_code}|%{remote_ip}|%{time_namelookup}|%{time_connect}|%{time_appconnect}|%{time_total}" \
+            "$TARGET_URL" 2>"$TMP_ERR")"
+          CURL_EXIT=$?
+          set -e
+
+          ERR_MSG="$(tr '\n' ' ' < "$TMP_ERR" | xargs || true)"
+          rm -f "$TMP_ERR"
+
+          IFS='|' read -r HTTP_CODE REMOTE_IP TIME_DNS TIME_CONNECT TIME_TLS TIME_TOTAL <<< "${CURL_METRICS:-000|||||}"
+
+          echo "Target URL: $TARGET_URL"
+          echo "Remote IP: ${REMOTE_IP:-<none>}"
+          echo "HTTP Response Code: ${HTTP_CODE:-000}"
+          echo "DNS Lookup Time: ${TIME_DNS:-0}s"
+          echo "TCP Connect Time: ${TIME_CONNECT:-0}s"
+          echo "TLS Handshake Time: ${TIME_TLS:-0}s"
+          echo "Total Response Time: ${TIME_TOTAL:-0}s"
+
+          if [ "$CURL_EXIT" -eq 0 ]; then
+            STATUS_LINE="SUCCESS (HTTPS connection reached api.data.gov.in; curl exit 0)"
+          else
+            STATUS_LINE="FAILURE (curl exit $CURL_EXIT: ${ERR_MSG:-unknown transport error})"
+          fi
+          echo "Connection Result: $STATUS_LINE"
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "## data.gov.in Connectivity Test"
+              echo ""
+              echo "- **Runner:** \`ubuntu-latest\`"
+              echo "- **DNS A:** \`${DNS_A:-<none>}\`"
+              echo "- **DNS AAAA:** \`${DNS_AAAA:-<none>}\`"
+              echo "- **Remote IP:** \`${REMOTE_IP:-<none>}\`"
+              echo "- **HTTP Code:** \`${HTTP_CODE:-000}\`"
+              echo "- **Response Time:** \`${TIME_TOTAL:-0}s\` (connect: \`${TIME_CONNECT:-0}s\`, TLS: \`${TIME_TLS:-0}s\`)"
+              echo "- **Result:** $STATUS_LINE"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$CURL_EXIT" -ne 0 ]; then
+            exit "$CURL_EXIT"
+          fi
